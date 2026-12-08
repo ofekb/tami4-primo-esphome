@@ -1,0 +1,1433 @@
+# Tami4 Primo (controller "T7", firmware V2.7.21) - local UART integration
+#
+# This file holds ONLY the UART-related part. Keep your existing
+# esphome / esp32 / logger / api / ota / wifi blocks unchanged and replace
+# everything from "uart:" downwards with this content.
+#
+# How it talks to the controller
+#   The controller exposes a text shell on its service UART (115200 8N1).
+#   A command is a line terminated by CR. The controller echoes the line,
+#   prints zero or more reply lines and finishes with "OK" or "ERROR <n>".
+#   The command list was printed by the controller itself ("ls").
+#
+# Verified on the device (2026-12-08): ls, temp, input, output, ver, get_wu,
+#   get_errors_bitmap, get_hwt_type, get_selftest_results.
+#
+# Control commands (names from "ls"; their replies and arguments have not
+# been examined yet):
+#   EH1 / EH0  extra hot (boil) on / off   - buttons "Boil Water", "Cancel Boil"
+#   DCW / DHW  dispense cold / hot water   - buttons "Dispense Cold", "Dispense Hot"
+#   STP        stop dispensing             - button "Stop Dispensing"
+#   GPL        parameter list              - button "Read All Parameters"
+# They were chosen because the firmware's own debug texts name the matching
+# functions (StartColdWaterDispensing, StartHotWaterDispensing,
+# StopWaterDispensing, "Enable Extra Hot mode").
+# Seen on the device (video, 2026-12-08): a dose started from Home Assistant
+# pours water for about six seconds (200 mL at 2 L/min) and stops by itself.
+# The controller's text replies to these commands have not been logged yet.
+#
+# "Quick Action" (select) offers the same actions as one entity. It exists
+# for Apple Home: the HomeKit Bridge turns a select into a single accessory.
+# It runs on the device and shows up in Apple Home as one accessory.
+# "Amount Preset" (select) offers fixed amounts the same way, because a
+# number entity cannot pass through the bridge. It was added after the last
+# flash and has not run on the device yet.
+# Everything else in the "ls" list is only reachable through the manual
+# command field, behind the safety switches below.
+#
+# Amounts: the controller itself measures water by valve time (its litre
+# counter is the inlet seconds divided by 30, i.e. 2 L/min). A dose is
+# therefore: start command, wait amount / flow rate, STP.
+# After every STP this firmware checks that the valve really closed. "Dispense
+# Hot" stays locked until that has been seen once (on cold water) since boot.
+#
+# Front button codes seen in "Buttons:" (decimal bit mask): 1 cold, 2 hot,
+# 4 extra hot, 8 warm, 16 jug.
+#
+# Observed shell behaviour that shaped this firmware
+#   * An EMPTY line (a bare CR) makes the controller run the previous command
+#     again. This firmware therefore never sends an empty line, and after
+#     every command that is not a verified read-only one it immediately sends
+#     "temp", so that the command a stray CR could repeat is always harmless.
+#   * The echo is produced in the controller's receive interrupt and can land
+#     in the middle of a debug print. Commands are only sent while the line
+#     is quiet and every telemetry line is validated as a whole.
+#
+# Safety tiers enforced here
+#   1. Verified read-only commands, and STP / EH1 / EH0: always allowed.
+#   2. Any other command (dispensing included): only while "Control Enabled" is ON.
+#   3. Commands whose names suggest erasing, resetting, writing parameters or
+#      leaving normal operation: additionally need "Expert Mode".
+#   Both switches are OFF after every restart and switch themselves off after
+#   15 minutes without a manual command.
+
+uart:
+  - id: tami4_uart
+    rx_pin: GPIO4
+    tx_pin: GPIO5
+    baud_rate: 115200
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+    rx_buffer_size: 8192
+
+globals:
+  # Bytes of the line currently being received (no terminator yet).
+  - id: rx_buf
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Pending commands, one per line. Prefix "P:" = poll, "U:" = manual request.
+  - id: cmd_queue
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Queue entry that is waiting for its "OK" / "ERROR", empty when idle.
+  - id: cmd_inflight
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Short one-line form of the reply to the command in flight.
+  - id: cmd_reply
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Complete reply of the last manual command, one line per "\n".
+  - id: last_reply
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Command requested by a button or by the manual command field.
+  - id: user_cmd_request
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  # Parameter table, one "[id] NAME=value" entry per line, leading "\n" sentinel.
+  - id: param_table
+    type: std::string
+    restore_value: no
+    initial_value: '"\n"'
+  # Error text that was published last ("\x01" = nothing published yet).
+  - id: err_published
+    type: std::string
+    restore_value: no
+    initial_value: '"\x01"'
+  # Error text that waits for a confirming second read.
+  - id: err_candidate
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: last_rx_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: cmd_sent_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Earliest time at which the next command may be transmitted.
+  - id: next_cmd_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Start of the periodic IO block that is currently being received.
+  - id: io_block_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Time of the last accepted manual command (or of arming the control switch).
+  - id: arm_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: boot_done
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: refresh_request
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: in_io_block
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: control_was_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Read position of the "Print Last Reply" button, -1 when idle.
+  - id: print_pos
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  # Commands in a row that got no answer at all.
+  - id: missed_answers
+    type: int
+    restore_value: no
+    initial_value: '0'
+  # Valve states as last reported by the controller.
+  - id: cold_open
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: hot_open
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # Dose time asked for by a "Dispense ..." button, consumed by the engine.
+  - id: dose_request_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # Dose time of the DCW / DHW that is queued or in flight.
+  - id: dose_hold_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # A dose is running and STP is due at dose_end_ms.
+  - id: dose_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: dose_end_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  # After an STP: check at stop_check_ms that the valves are closed.
+  - id: stop_check_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: stop_check_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: open_at_stop
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # STP was seen to close an open valve since boot.
+  - id: stop_verified
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+interval:
+  # ---------------------------------------------------------------------------
+  # Command engine: schedules polls, accepts manual requests, sends one command
+  # at a time, reads lines, matches replies and publishes what it understands.
+  # ---------------------------------------------------------------------------
+  - interval: 10ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // ---- helpers ----
+          // Render control bytes visibly so that log lines are lossless.
+          auto esc = [](const std::string &s) -> std::string {
+            std::string o;
+            char tmp[8];
+            for (unsigned char ch : s) {
+              if (ch == '\r') { o += "\\r"; }
+              else if (ch == '\n') { o += "\\n"; }
+              else if (ch == '\t') { o += "\\t"; }
+              else if (ch == '\\') { o += "\\\\"; }
+              else if (ch < 0x20 || ch > 0x7E) { snprintf(tmp, sizeof(tmp), "\\x%02X", ch); o += tmp; }
+              else { o += (char) ch; }
+            }
+            return o;
+          };
+          auto has = [](const std::string &s, const char *p) -> bool {
+            return s.find(p) != std::string::npos;
+          };
+          // Leading run of [A-Za-z0-9_]: the command name without its arguments.
+          auto token_of = [](const std::string &s) -> std::string {
+            size_t i = 0;
+            while (i < s.size() && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+                                    (s[i] >= '0' && s[i] <= '9') || s[i] == '_')) i++;
+            return s.substr(0, i);
+          };
+          // Commands that were verified on the device to only print information.
+          auto is_read_only = [](const std::string &t) -> bool {
+            static const char *const LIST[] = {
+                "ls", "temp", "input", "output", "ver", "get_wu", "get_errors_bitmap",
+                "get_hwt_type", "get_selftest_results"};
+            for (const char *w : LIST) if (t == w) return true;
+            return false;
+          };
+          // Names that suggest erasing, resetting, writing parameters or leaving
+          // normal operation. Compared without case, in case the shell ignores it.
+          auto is_expert = [](const std::string &t) -> bool {
+            static const char *const LIST[] = {
+                "restore_factory_settings", "reset", "set_shipping_mode", "set_production_mode",
+                "testing_mode", "RPL", "RP", "RCL", "RC", "SP"};
+            for (const char *w : LIST) {
+              size_t i = 0;
+              while (i < t.size() && w[i] != '\0') {
+                char x = t[i], y = w[i];
+                if (x >= 'A' && x <= 'Z') x = (char) (x + 32);
+                if (y >= 'A' && y <= 'Z') y = (char) (y + 32);
+                if (x != y) break;
+                i++;
+              }
+              if (i == t.size() && w[i] == '\0') return true;
+            }
+            return false;
+          };
+          // Candidate control commands that never need the control switch:
+          // stopping the water and the boil that the original app also offers.
+          auto is_always = [](const std::string &cmd) -> bool {
+            return cmd == "STP" || cmd == "EH1" || cmd == "EH0";
+          };
+          auto queued = [&](const std::string &entry) -> bool {
+            return ("\n" + id(cmd_queue)).find("\n" + entry + "\n") != std::string::npos;
+          };
+          auto enqueue_poll = [&](const char *cmd) {
+            std::string entry = std::string("P:") + cmd;
+            if (id(cmd_inflight) != entry && !queued(entry)) id(cmd_queue) += entry + "\n";
+          };
+          // Make sure that the next command on the wire is a harmless one.
+          auto neutralize = [&]() {
+            if (id(cmd_queue).compare(0, 2, "P:") != 0) id(cmd_queue).insert(0, "P:temp\n");
+          };
+
+          // ---- 1. start-up: wait until Wi-Fi and logging have settled ----
+          if (!id(boot_done) && now > 5000) {
+            id(boot_done) = true;
+            id(refresh_request) = true;
+            id(next_cmd_ms) = now;
+          }
+
+          // ---- 2. poll schedule (verified read-only commands only) ----
+          // "temp" is first on purpose: if the controller line buffer holds
+          // stray bytes, only this first command is lost.
+          struct PollDef { const char *cmd; uint32_t period_ms; };
+          static const PollDef POLLS[] = {
+              {"temp", 10000},
+              {"input", 0},  // period comes from "Input Poll Interval"
+              {"get_errors_bitmap", 30000},
+              {"get_wu", 60000},
+              {"ver", 600000},
+              {"get_hwt_type", 600000},
+              {"get_selftest_results", 600000}};
+          static const int POLL_COUNT = sizeof(POLLS) / sizeof(POLLS[0]);
+          static uint32_t poll_due[sizeof(POLLS) / sizeof(POLLS[0])];
+          if (id(boot_done)) {
+            bool all = id(refresh_request);
+            id(refresh_request) = false;
+            if (all || id(polling_enabled).state) {
+              for (int i = 0; i < POLL_COUNT; i++) {
+                if (!all && (int32_t) (now - poll_due[i]) < 0) continue;
+                uint32_t period = POLLS[i].period_ms;
+                if (period == 0) {
+                  float s = id(input_poll_s).state;
+                  if (!(s >= 1.0f)) s = 5.0f;
+                  if (s > 60.0f) s = 60.0f;
+                  period = (uint32_t) (s * 1000.0f);
+                }
+                poll_due[i] = now + period;
+                enqueue_poll(POLLS[i].cmd);
+              }
+            }
+          }
+
+          // ---- 3. the safety switches switch themselves off again ----
+          if (id(control_enabled).state) {
+            if (!id(control_was_on)) {
+              id(control_was_on) = true;
+              id(arm_ms) = now;
+            } else if ((now - id(arm_ms)) > 900000UL) {
+              ESP_LOGW("TAMI_CMD", "no manual command for 15 minutes, control switched off");
+              id(control_enabled).turn_off();
+              id(expert_mode).turn_off();
+              id(control_was_on) = false;
+            }
+          } else {
+            id(control_was_on) = false;
+          }
+
+          // ---- 4. accept a manual request and apply the safety tiers ----
+          if (!id(user_cmd_request).empty()) {
+            std::string req = id(user_cmd_request);
+            id(user_cmd_request).clear();
+            while (!req.empty() && (req.back() == ' ' || req.back() == '\r' || req.back() == '\n')) req.pop_back();
+            size_t first = req.find_first_not_of(' ');
+            if (first == std::string::npos) req.clear(); else req.erase(0, first);
+
+            bool printable = true;
+            for (unsigned char ch : req) if (ch < 0x20 || ch > 0x7E) printable = false;
+            std::string token = token_of(req);
+            // The dose time belongs to this request only.
+            uint32_t dose_ms = id(dose_request_ms);
+            id(dose_request_ms) = 0;
+
+            std::string refusal;
+            if (req.empty()) refusal = "empty command (never sent: an empty line repeats the previous command)";
+            else if (!printable) refusal = "only printable ASCII is allowed";
+            else if (req.size() > 29) refusal = "longer than the 29 character line buffer of the controller";
+            else if (token.empty()) refusal = "a command must start with a letter or a digit";
+            else if (!is_read_only(token) && !is_always(req) && !id(control_enabled).state) refusal = "BLOCKED: turn on 'Control Enabled' first";
+            else if (is_expert(token) && !id(expert_mode).state) refusal = "BLOCKED: needs 'Expert Mode' as well";
+
+            if (!refusal.empty()) {
+              ESP_LOGW("TAMI_CMD", "'%s' not sent: %s", req.c_str(), refusal.c_str());
+              id(last_cmd_result).publish_state((req + " -> " + refusal).substr(0, 250));
+            } else {
+              // Manual requests go in front of the polls, behind earlier manual requests.
+              size_t pos = 0;
+              while (id(cmd_queue).compare(pos, 2, "U:") == 0) {
+                size_t nl = id(cmd_queue).find('\n', pos);
+                if (nl == std::string::npos) { pos = id(cmd_queue).size(); break; }
+                pos = nl + 1;
+              }
+              id(cmd_queue).insert(pos, "U:" + req + "\n");
+              id(arm_ms) = now;
+              // A stop from anywhere also ends a running dose timer.
+              if (req == "STP") id(dose_pending) = false;
+              // A bare start command never runs open-ended: without a dose
+              // from a button it is stopped after five seconds.
+              if (req == "DCW" || req == "DHW") id(dose_hold_ms) = dose_ms > 0 ? dose_ms : 5000;
+            }
+          }
+
+          // ---- 4b. timed dose: stop the water when the requested time is over ----
+          if (id(dose_pending) && (int32_t) (now - id(dose_end_ms)) >= 0) {
+            id(dose_pending) = false;
+            id(cmd_queue).insert(0, "U:STP\n");
+          }
+
+          // ---- 4c. after every STP: did the water really stop? ----
+          if (id(stop_check_pending) && (int32_t) (now - id(stop_check_ms)) >= 0) {
+            id(stop_check_pending) = false;
+            if (id(cold_open) || id(hot_open)) {
+              id(stop_verified) = false;
+              ESP_LOGW("TAMI_CMD", "a valve is still open 1.5 s after STP: stop the water with any front button");
+              id(last_cmd_result).publish_state("STP did not stop the water - press any front button");
+            } else if (id(open_at_stop)) {
+              if (!id(stop_verified)) ESP_LOGI("TAMI_CMD", "STP closed the valve: remote stop verified");
+              id(stop_verified) = true;
+            }
+          }
+
+          // ---- 5. read everything that is waiting in the UART RX buffer ----
+          std::string out;
+          bool got = false;
+          while (id(tami4_uart).available() > 0) {
+            uint8_t b = 0;
+            if (!id(tami4_uart).read_byte(&b)) break;
+            got = true;
+            if (b != '\n') {
+              // NUL bytes only appear as line noise while the controller boots.
+              if (b != 0 && id(rx_buf).size() < 400) id(rx_buf) += (char) b;
+              continue;
+            }
+
+            std::string line = id(rx_buf);
+            id(rx_buf).clear();
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.empty()) continue;
+
+            bool busy = !id(cmd_inflight).empty();
+            bool is_user = busy && id(cmd_inflight)[0] == 'U';
+            std::string cmd_text = busy ? id(cmd_inflight).substr(2) : std::string();
+
+            // The controller echoes every command line.
+            if (busy && line == cmd_text) continue;
+
+            const char *l = line.c_str();
+            int a = 0, b2 = 0, c = 0, n = 0;
+            char name[40];
+
+            // ---- 5a. end of a reply ----
+            bool is_ok = (line == "OK");
+            bool is_error = !is_ok && sscanf(l, "ERROR %d%n", &a, &n) == 1 && n > 0 && l[n] == '\0';
+            if (is_ok || is_error) {
+              if (!busy) {
+                // Nobody waits for it: a late answer, or a command typed elsewhere.
+                if (!out.empty()) {
+                  ESP_LOGI("TAMI_RX", "%s", out.c_str());
+                  out.clear();
+                }
+                ESP_LOGI("TAMI_RX", "unsolicited %s", l);
+                continue;
+              }
+              std::string reply = id(cmd_reply);
+              if (is_ok) {
+                // Replies are checked for their expected shape before use, so
+                // that a late reply of an earlier command cannot be mistaken.
+                if (cmd_text == "get_errors_bitmap") {
+                  if (reply == id(err_published)) {
+                    id(err_candidate).clear();
+                  } else if (reply.empty() || reply == id(err_candidate)) {
+                    // "No errors" is an empty reply. Anything else must be
+                    // read twice with the same result before it is believed.
+                    id(errors_text).publish_state(reply.empty() ? "none" : reply.substr(0, 250));
+                    id(error_present).publish_state(!reply.empty());
+                    id(err_published) = reply;
+                    id(err_candidate).clear();
+                  } else {
+                    // One immediate second read; after that the regular
+                    // poll does the comparing.
+                    bool first = id(err_candidate).empty();
+                    id(err_candidate) = reply;
+                    if (first) id(cmd_queue).insert(0, "P:get_errors_bitmap\n");
+                  }
+                } else if (cmd_text == "ver") {
+                  // "T7 | V2.7.21 Sep 23 2019 17:12:21" -> one line.
+                  size_t bar = reply.find(" | V");
+                  if (bar != std::string::npos && reply[bar + 4] >= '0' && reply[bar + 4] <= '9') {
+                    id(fw_version).publish_state((reply.substr(0, bar) + " " + reply.substr(bar + 3)).substr(0, 250));
+                  }
+                } else if (cmd_text == "get_hwt_type") {
+                  if (reply.compare(0, 8, "Hot Tank") == 0) id(tank_type).publish_state(reply.substr(0, 250));
+                } else if (cmd_text == "get_selftest_results") {
+                  if (has(reply, "Tests:")) id(selftest).publish_state(reply.substr(0, 250));
+                }
+              }
+              if (is_user) {
+                if (!out.empty()) {
+                  ESP_LOGI("TAMI_RX", "%s", out.c_str());
+                  out.clear();
+                }
+                std::string summary = cmd_text + " -> " + line;
+                if (!reply.empty()) summary += " | " + reply;
+                if (is_ok) ESP_LOGI("TAMI_CMD", "%s", summary.substr(0, 400).c_str());
+                else ESP_LOGW("TAMI_CMD", "%s", summary.substr(0, 400).c_str());
+                id(last_cmd_result).publish_state(summary.substr(0, 250));
+                if (!is_read_only(token_of(cmd_text))) neutralize();
+                if (cmd_text == "DCW" || cmd_text == "DHW") {
+                  if (is_ok && id(dose_hold_ms) > 0) {
+                    // The water should be running now: stop it when the dose
+                    // time is over, and read the valve states soon.
+                    id(dose_pending) = true;
+                    id(dose_end_ms) = now + id(dose_hold_ms);
+                    for (int i = 0; i < POLL_COUNT; i++) if (strcmp(POLLS[i].cmd, "input") == 0) poll_due[i] = now + 500;
+                  }
+                  id(dose_hold_ms) = 0;
+                }
+              } else if (is_error) {
+                ESP_LOGW("TAMI_CMD", "poll '%s' answered %s", cmd_text.c_str(), l);
+              }
+              id(link_ok).publish_state(true);
+              id(missed_answers) = 0;
+              id(cmd_inflight).clear();
+              id(next_cmd_ms) = now + 40;
+              continue;
+            }
+
+            // ---- 5b. classify the line ----
+            // The periodic IO block has no prefix on its inner lines, so it is
+            // tracked by its start and end markers.
+            bool io_start = has(line, "[PERIODIC IO PRINTS]");
+            bool io_end = has(line, "[END OF PERIODIC IO PRINTS]");
+            if (io_end) {
+              id(in_io_block) = false;
+            } else if (io_start) {
+              id(in_io_block) = true;
+              id(io_block_ms) = now;
+            } else if (id(in_io_block) && (now - id(io_block_ms)) > 1000) {
+              id(in_io_block) = false;
+            }
+            size_t dbg_pos = line.find("DBG:\t");
+            bool is_dbg = dbg_pos != std::string::npos;
+            bool is_params = has(line, "PARAMS: [");
+            bool periodic = io_start || io_end || id(in_io_block) || has(line, "[PERIODIC_TEMP]");
+            bool unsolicited = periodic || is_dbg;
+            bool chatter = periodic;
+
+            // ---- 5c. publish whatever is recognised (whole-line matches only) ----
+            if (sscanf(l, "PARAMS: [%d] %39s = %d%n", &a, name, &b2, &n) == 3 && n > 0 && l[n] == '\0') {
+              // Insert or update the entry of this parameter id.
+              char entry[80];
+              char key[16];
+              snprintf(entry, sizeof(entry), "[%d] %s=%d", a, name, b2);
+              snprintf(key, sizeof(key), "\n[%d] ", a);
+              size_t pos = id(param_table).find(key);
+              if (pos != std::string::npos) {
+                size_t end = id(param_table).find('\n', pos + 1);
+                if (end == std::string::npos) end = id(param_table).size();
+                id(param_table).replace(pos + 1, end - (pos + 1), entry);
+              } else {
+                id(param_table) += entry;
+                id(param_table) += "\n";
+              }
+              id(last_param).publish_state(entry);
+              int count = 0;
+              for (char ch : id(param_table)) if (ch == '\n') count++;
+              id(param_count).publish_state(count - 1);
+            } else if (is_dbg) {
+              // Real-time events, only present while DEBUG PRINTS is enabled.
+              const char *m = l + dbg_pos + 5;
+              const char *dosage = strstr(m, "DosageCalc : ");
+              // "Dispensing" follows the two outlet valves: a warm cup switches
+              // from the cold valve to the hot one without a pause.
+              if (strcmp(m, "COLD VALVE: Opened") == 0) {
+                id(cold_open) = true;
+                id(out_4).publish_state(true);
+                id(dispensing).publish_state(true);
+              } else if (strcmp(m, "COLD VALVE: Closed") == 0) {
+                id(cold_open) = false;
+                id(out_4).publish_state(false);
+                id(dispensing).publish_state(id(hot_open));
+              } else if (strcmp(m, "HOT VALVE: Opened") == 0) {
+                id(hot_open) = true;
+                id(out_5).publish_state(true);
+                id(dispensing).publish_state(true);
+              } else if (strcmp(m, "HOT VALVE: Closed") == 0) {
+                id(hot_open) = false;
+                id(out_5).publish_state(false);
+                id(dispensing).publish_state(id(cold_open));
+              }
+              else if (strcmp(m, "INLET VALVE: Opened") == 0) id(out_6).publish_state(true);
+              else if (strcmp(m, "INLET VALVE: Closed") == 0) id(out_6).publish_state(false);
+              else if (strcmp(m, "UVLAMP: ON") == 0) id(out_0).publish_state(true);
+              else if (strcmp(m, "UVLAMP: OFF") == 0) id(out_0).publish_state(false);
+              else if (strcmp(m, "COMPRESSOR: ON") == 0) id(out_2).publish_state(true);
+              else if (strcmp(m, "COMPRESSOR: OFF") == 0) id(out_2).publish_state(false);
+              else if (strncmp(m, "WD: Started ", 12) == 0) id(dispensing).publish_state(true);
+              else if (strstr(m, "dispensing done") != nullptr || strcmp(m, "WD: StopWaterDispensing") == 0) {
+                id(dosage_left).publish_state(0);
+                if (!id(cold_open) && !id(hot_open)) id(dispensing).publish_state(false);
+              }
+              else if (strncmp(m, "HEATER: ON", 10) == 0) id(out_3).publish_state(true);
+              else if (sscanf(m, "WD: Num of Cold dispensings:%d", &a) == 1) id(cold_count).publish_state(a);
+              else if (sscanf(m, "WD: COLD Water usage:%d", &a) == 1) id(cold_usage).publish_state(a);
+              else if (sscanf(m, "WD: HOT Water usage:%d", &a) == 1) id(hot_usage).publish_state(a);
+              else if (sscanf(m, "WD: INLET Water usage:%d", &a) == 1) id(inlet_usage).publish_state(a);
+              else if (sscanf(m, "WD: Num of Extra hot cycles:%d", &a) == 1) id(exhot_cycles).publish_state(a);
+              else if (sscanf(m, "WD: HEATING 70-80 GRADIENT:%d", &a) == 1) id(heating_gradient).publish_state(a);
+              else if (sscanf(m, "WD: COOLING GRADIENT:%d", &a) == 1) id(cooling_gradient).publish_state(a);
+              // Both run-time counters are seconds (the heater one was seen to
+              // gain 6 in 6 s); hours keep the value exact in a float.
+              else if (sscanf(m, "WD: HEATER Usage:%d", &a) == 1) id(heater_hours).publish_state(a / 3600.0f);
+              else if (sscanf(m, "WD: Compressor Usage:%d", &a) == 1) id(compressor_hours).publish_state(a / 3600.0f);
+              else if (dosage != nullptr) {
+                // Counts down ten times per second; publish whole seconds only.
+                if (sscanf(dosage + 13, "%d", &a) == 1 && a % 10 == 0) id(dosage_left).publish_state(a / 10.0f);
+                chatter = true;
+              }
+              else if (strncmp(m, "Parameter Count:", 16) == 0) {
+                // The controller has just booted: read everything again soon.
+                for (int i = 0; i < POLL_COUNT; i++) poll_due[i] = now + 3000;
+              }
+              // Keep counters and repeating timers out of the event sensor.
+              bool noisy = dosage != nullptr || strncmp(m, "MMI: MMI_", 9) == 0 ||
+                           strstr(m, "usage:") != nullptr || strstr(m, "Usage:") != nullptr ||
+                           strstr(m, "dispensings:") != nullptr || strstr(m, "cycles:") != nullptr ||
+                           strstr(m, "GRADIENT") != nullptr || strstr(m, "Sensor=") != nullptr ||
+                           strstr(m, "TimeLeft=") != nullptr || strstr(m, "preEh") != nullptr ||
+                           strstr(m, "Buttons disable") != nullptr ||
+                           strstr(m, "OnTimer10S") != nullptr || strncmp(m, "MMI: enumLCDMode", 16) == 0;
+              if (!noisy) id(last_event).publish_state(std::string(m).substr(0, 200));
+            } else if ((sscanf(l, "[PERIODIC_TEMP] HT= %d, HB= %d, CB= %d%n", &a, &b2, &c, &n) == 3 && n > 0 && l[n] == '\0') ||
+                       (sscanf(l, "HT= %d, HB= %d, CB= %d%n", &a, &b2, &c, &n) == 3 && n > 0 && l[n] == '\0')) {
+              // Values outside this window can only be a damaged line.
+              if (a > -30 && a < 130 && b2 > -30 && b2 < 130 && c > -30 && c < 130) {
+                id(temp_ht).publish_state(a);
+                id(temp_hb).publish_state(b2);
+                id(temp_cb).publish_state(c);
+              }
+            } else if (sscanf(l, "A2D: HT= %d, HB= %d, CB= %d%n", &a, &b2, &c, &n) == 3 && n > 0 && l[n] == '\0') {
+              id(adc_ht).publish_state(a);
+              id(adc_hb).publish_state(b2);
+              id(adc_cb).publish_state(c);
+            } else if (sscanf(l, "Inputs: UV_POS=%d, UV_READY=%d, HEATER_FEEDBACK=%d%n", &a, &b2, &c, &n) == 3 && n > 0 && l[n] == '\0') {
+              id(in_uv_pos).publish_state(a != 0);
+              id(in_uv_ready).publish_state(b2 != 0);
+              id(in_heater_fb).publish_state(c != 0);
+            } else if (sscanf(l, "Buttons: %39s%n", name, &n) == 1 && n > 0 && l[n] == '\0') {
+              // Decimal bit mask: 1 cold, 2 hot, 4 extra hot, 8 warm, 16 jug.
+              id(buttons_raw).publish_state(name);
+            } else if (sscanf(l, "Water Usage %d%n", &a, &n) == 1 && n > 0 && l[n] == '\0') {
+              id(water_usage).publish_state(a);
+            } else {
+              // Output rows look like " 3,     HEATER,0"; the first one follows "Outputs:".
+              const char *o = l;
+              if (strncmp(o, "Outputs:", 8) == 0) o += 8;
+              n = 0;
+              if (sscanf(o, "%d, %39[^,],%d%n", &a, name, &b2, &n) == 3 && n > 0 && o[n] == '\0' && (b2 == 0 || b2 == 1)) {
+                bool on = (b2 != 0);
+                switch (a) {
+                  case 0: id(out_0).publish_state(on); break;
+                  case 1: id(out_1).publish_state(on); break;
+                  case 2: id(out_2).publish_state(on); break;
+                  case 3: id(out_3).publish_state(on); break;
+                  case 4:
+                    id(cold_open) = on;
+                    id(out_4).publish_state(on);
+                    id(dispensing).publish_state(on || id(hot_open));
+                    break;
+                  case 5:
+                    id(hot_open) = on;
+                    id(out_5).publish_state(on);
+                    id(dispensing).publish_state(on || id(cold_open));
+                    break;
+                  case 6: id(out_6).publish_state(on); break;
+                  case 7: id(out_7).publish_state(on); break;
+                  case 8: id(out_8).publish_state(on); break;
+                  case 9: id(out_9).publish_state(on); break;
+                  case 10: id(out_10).publish_state(on); break;
+                  case 11: id(out_11).publish_state(on); break;
+                  case 12: id(out_12).publish_state(on); break;
+                  case 13: id(out_13).publish_state(on); break;
+                  case 14: id(out_14).publish_state(on); break;
+                  case 15: id(out_15).publish_state(on); break;
+                  case 16: id(out_16).publish_state(on); break;
+                  default: break;
+                }
+              }
+            }
+
+            // ---- 5d. reply bookkeeping ----
+            if (busy && !unsolicited) {
+              bool keep = is_user || cmd_text == "ver" || cmd_text.compare(0, 4, "get_") == 0;
+              if (keep && !is_params && id(cmd_reply).size() < 500) {
+                // Trim and collapse runs of blanks for the one-line form.
+                std::string t;
+                for (char ch : line) {
+                  if (ch == ' ' && (t.empty() || t.back() == ' ')) continue;
+                  t += ch;
+                }
+                if (!t.empty()) {
+                  if (!id(cmd_reply).empty()) id(cmd_reply) += " | ";
+                  id(cmd_reply) += t;
+                }
+              }
+              if (is_user && id(last_reply).size() < 8000) {
+                id(last_reply) += line;
+                id(last_reply) += "\n";
+              }
+            }
+
+            // ---- 5e. logging ----
+            // Periodic telemetry and countdown lines: verbose level only.
+            // Replies to polls: not logged. Everything else: info level.
+            if (chatter) {
+              ESP_LOGV("TAMI_RX", "%s", esc(line).c_str());
+            } else if (unsolicited || !busy || is_user) {
+              if (!out.empty()) out += " | ";
+              out += esc(line);
+              if (out.size() > 300) {
+                ESP_LOGI("TAMI_RX", "%s", out.c_str());
+                out.clear();
+              }
+            }
+          }
+          if (!out.empty()) ESP_LOGI("TAMI_RX", "%s", out.c_str());
+          if (got) id(last_rx_ms) = now;
+
+          // Bytes without a line terminator are dropped once the line is silent.
+          if (!got && !id(rx_buf).empty() && (now - id(last_rx_ms)) > 150) {
+            if (id(cmd_inflight).empty()) {
+              ESP_LOGD("TAMI_RX", "(no terminator) \"%s\"", esc(id(rx_buf)).c_str());
+            }
+            id(rx_buf).clear();
+          }
+
+          // ---- 6. give up on a command that got no "OK" / "ERROR" ----
+          if (!id(cmd_inflight).empty()) {
+            bool user = id(cmd_inflight)[0] == 'U';
+            uint32_t limit = user ? 15000 : 2500;
+            if ((now - id(cmd_sent_ms)) > limit) {
+              std::string cmd_text = id(cmd_inflight).substr(2);
+              // An unplugged controller must not flood the log: report the
+              // first miss and then one in fifty.
+              id(missed_answers) += 1;
+              if (user || id(missed_answers) % 50 == 1) {
+                ESP_LOGW("TAMI_CMD", "no answer to '%s' (%d in a row)", cmd_text.c_str(), id(missed_answers));
+              }
+              if (user) {
+                std::string summary = cmd_text + " -> NO ANSWER";
+                if (!id(cmd_reply).empty()) summary += " | " + id(cmd_reply);
+                id(last_cmd_result).publish_state(summary.substr(0, 250));
+                if (!is_read_only(token_of(cmd_text))) neutralize();
+                if (cmd_text == "DCW" || cmd_text == "DHW") {
+                  // Unknown whether the water runs: ask for a stop anyway.
+                  id(dose_hold_ms) = 0;
+                  id(cmd_queue).insert(0, "U:STP\n");
+                }
+              }
+              id(link_ok).publish_state(false);
+              id(cmd_inflight).clear();
+              id(next_cmd_ms) = now + 200;
+            }
+          }
+
+          // ---- 7. transmit the next queued command while the line is quiet ----
+          static uint32_t tx_wait_since = 0;
+          static bool tx_waiting = false;
+          if (id(cmd_inflight).empty() && !id(cmd_queue).empty() &&
+              (int32_t) (now - id(next_cmd_ms)) >= 0) {
+            if (!tx_waiting) {
+              tx_waiting = true;
+              tx_wait_since = now;
+            }
+            bool quiet = id(rx_buf).empty() && (now - id(last_rx_ms)) >= 30;
+            // Do not wait forever for a gap if the controller prints all the time.
+            if (quiet || (now - tx_wait_since) > 1500) {
+              tx_waiting = false;
+              size_t nl = id(cmd_queue).find('\n');
+              std::string entry = id(cmd_queue).substr(0, nl);
+              id(cmd_queue).erase(0, nl == std::string::npos ? id(cmd_queue).size() : nl + 1);
+              if (entry.size() > 2) {
+                std::string wire = entry.substr(2) + "\r";
+                id(cmd_inflight) = entry;
+                id(cmd_reply).clear();
+                id(cmd_sent_ms) = now;
+                if (entry[0] == 'U') {
+                  id(last_reply) = ">>> " + entry.substr(2) + "\n";
+                  ESP_LOGI("TAMI_CMD", ">>> %s", entry.c_str() + 2);
+                }
+                if (entry == "U:STP") {
+                  // Remember whether water was running, read the valves again
+                  // soon and judge the result 1.5 s from now.
+                  id(open_at_stop) = id(cold_open) || id(hot_open);
+                  id(stop_check_pending) = true;
+                  id(stop_check_ms) = now + 1500;
+                  for (int i = 0; i < POLL_COUNT; i++) if (strcmp(POLLS[i].cmd, "input") == 0) poll_due[i] = now + 300;
+                }
+                id(tami4_uart).write_array(reinterpret_cast<const uint8_t *>(wire.data()), wire.size());
+              }
+            }
+          } else {
+            tx_waiting = false;
+          }
+
+  # ---------------------------------------------------------------------------
+  # "Print Last Reply": writes the stored reply to the log a few lines at a
+  # time, so that long replies are complete even if live logging lost lines.
+  # ---------------------------------------------------------------------------
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (id(print_pos) < 0) return;
+          const std::string &t = id(last_reply);
+          size_t pos = (size_t) id(print_pos);
+          if (pos >= t.size()) {
+            ESP_LOGI("TAMI_REPLY", "--- end of reply, %d bytes ---", (int) t.size());
+            id(print_pos) = -1;
+            return;
+          }
+          std::string chunk;
+          for (int i = 0; i < 4 && pos < t.size() && chunk.size() < 300; i++) {
+            size_t end = t.find('\n', pos);
+            if (end == std::string::npos) end = t.size();
+            if (!chunk.empty()) chunk += " | ";
+            chunk += t.substr(pos, end - pos);
+            pos = end + 1;
+          }
+          ESP_LOGI("TAMI_REPLY", "%s", chunk.c_str());
+          id(print_pos) = (int) pos;
+
+text:
+  - platform: template
+    name: "Controller Command"
+    id: uart_command
+    icon: "mdi:console-line"
+    entity_category: config
+    mode: text
+    optimistic: true
+    min_length: 0
+    max_length: 29
+    initial_value: ""
+    restore_value: false
+
+number:
+  # How often "input" is polled. One second is useful while watching the
+  # "Buttons Raw" value during a physical key press.
+  - platform: template
+    name: "Input Poll Interval"
+    id: input_poll_s
+    icon: "mdi:timer-outline"
+    entity_category: config
+    optimistic: true
+    min_value: 1
+    max_value: 60
+    step: 1
+    initial_value: 5
+    restore_value: false
+    unit_of_measurement: "s"
+    mode: box
+  # Amount for the two "Dispense ..." buttons.
+  - platform: template
+    name: "Dispense Amount"
+    id: dose_ml
+    icon: "mdi:cup-water"
+    optimistic: true
+    min_value: 30
+    max_value: 2000
+    step: 10
+    initial_value: 200
+    restore_value: true
+    unit_of_measurement: "mL"
+    mode: box
+    # Keep "Amount Preset" in step: show the preset with this amount, or
+    # "Custom" when there is none.
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: |-
+                std::string want = std::to_string((int) (x + 0.5f)) + " mL";
+                auto idx = id(amount_preset).index_of(want.c_str());
+                size_t target = idx.has_value() ? idx.value() : 0;
+                auto shown = id(amount_preset).active_index();
+                return !shown.has_value() || shown.value() != target;
+            then:
+              - select.set_index:
+                  id: amount_preset
+                  index: !lambda |-
+                    std::string want = std::to_string((int) (x + 0.5f)) + " mL";
+                    auto idx = id(amount_preset).index_of(want.c_str());
+                    return idx.has_value() ? idx.value() : 0;
+  # Used to turn the amount into valve time. 2.0 is what the controller itself
+  # assumes; correct it after measuring a real dose.
+  - platform: template
+    name: "Dispense Flow Rate"
+    id: flow_rate
+    icon: "mdi:water-pump"
+    entity_category: config
+    optimistic: true
+    min_value: 0.5
+    max_value: 5
+    step: 0.05
+    initial_value: 2
+    restore_value: true
+    unit_of_measurement: "L/min"
+    mode: box
+
+switch:
+  - platform: template
+    name: "Polling Enabled"
+    id: polling_enabled
+    icon: "mdi:sync"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+  # Both safety switches are OFF after every restart on purpose.
+  - platform: template
+    name: "Control Enabled"
+    id: control_enabled
+    icon: "mdi:shield-lock-open-outline"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+  - platform: template
+    name: "Expert Mode"
+    id: expert_mode
+    icon: "mdi:alert-octagon-outline"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+button:
+  # ---- control commands, see the header of this file ----
+  - platform: template
+    name: "Boil Water"
+    id: btn_boil
+    icon: "mdi:kettle-steam"
+    on_press:
+      - lambda: |-
+          id(user_cmd_request) = "EH1";
+  - platform: template
+    name: "Cancel Boil"
+    id: btn_cancel_boil
+    icon: "mdi:kettle-off"
+    on_press:
+      - lambda: |-
+          id(user_cmd_request) = "EH0";
+  - platform: template
+    name: "Stop Dispensing"
+    id: btn_stop
+    icon: "mdi:stop-circle-outline"
+    on_press:
+      - lambda: |-
+          id(user_cmd_request) = "STP";
+  - platform: template
+    name: "Dispense Cold"
+    id: btn_dispense_cold
+    icon: "mdi:cup-water"
+    on_press:
+      - lambda: |-
+          // Valve time for the requested amount at the configured flow rate.
+          float ml = id(dose_ml).state;
+          float rate = id(flow_rate).state;
+          if (!(ml >= 30.0f)) ml = 200.0f;
+          if (ml > 2000.0f) ml = 2000.0f;
+          if (!(rate >= 0.5f)) rate = 2.0f;
+          id(dose_request_ms) = (uint32_t) (ml * 60.0f / rate);
+          id(user_cmd_request) = "DCW";
+  - platform: template
+    name: "Dispense Hot"
+    id: btn_dispense_hot
+    icon: "mdi:cup"
+    on_press:
+      - lambda: |-
+          // Near-boiling water is only started once the remote stop has been
+          // seen to work on cold water since the last restart.
+          if (!id(stop_verified)) {
+            ESP_LOGW("TAMI_CMD", "Dispense Hot refused: the remote stop is not verified yet");
+            id(last_cmd_result).publish_state("Dispense Hot is locked: run Dispense Cold once first");
+            return;
+          }
+          float ml = id(dose_ml).state;
+          float rate = id(flow_rate).state;
+          if (!(ml >= 30.0f)) ml = 200.0f;
+          if (ml > 2000.0f) ml = 2000.0f;
+          if (!(rate >= 0.5f)) rate = 2.0f;
+          id(dose_request_ms) = (uint32_t) (ml * 60.0f / rate);
+          id(user_cmd_request) = "DHW";
+  - platform: template
+    name: "Read All Parameters"
+    icon: "mdi:database-export-outline"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(user_cmd_request) = "GPL";
+  # ---- tools ----
+  - platform: template
+    name: "Send Controller Command"
+    icon: "mdi:send"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          // The trailing blank (trimmed by the engine) makes an empty field
+          // visible to the engine, which then reports that it was not sent.
+          id(user_cmd_request) = id(uart_command).state + " ";
+  - platform: template
+    name: "Refresh All"
+    icon: "mdi:refresh"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(refresh_request) = true;
+  - platform: template
+    name: "List Controller Commands"
+    icon: "mdi:format-list-bulleted"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(user_cmd_request) = "ls";
+  - platform: template
+    name: "Print Last Reply"
+    icon: "mdi:text-box-outline"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(print_pos) = 0;
+  - platform: template
+    name: "Dump Parameter Table"
+    icon: "mdi:table"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          // Print the table in pieces that fit into one log message each.
+          const std::string &t = id(param_table);
+          std::string chunk;
+          size_t start = 1;
+          int count = 0;
+          while (start < t.size()) {
+            size_t end = t.find('\n', start);
+            if (end == std::string::npos) end = t.size();
+            if (end > start) {
+              if (!chunk.empty()) chunk += " | ";
+              chunk += t.substr(start, end - start);
+              count++;
+              if (chunk.size() > 300) {
+                ESP_LOGI("TAMI_TABLE", "%s", chunk.c_str());
+                chunk.clear();
+              }
+            }
+            start = end + 1;
+          }
+          if (!chunk.empty()) ESP_LOGI("TAMI_TABLE", "%s", chunk.c_str());
+          ESP_LOGI("TAMI_TABLE", "%d parameter(s) known", count);
+  - platform: restart
+    name: "Restart ESP"
+    entity_category: config
+
+select:
+  # One entity that carries the remote actions. The Home Assistant HomeKit
+  # Bridge shows a select as ONE accessory with a switch per option, so Apple
+  # Home gets a single tile instead of one tile per button.
+  # Choosing an option presses the matching button above (same safety rules,
+  # same "Dispense Amount") and the select then goes back to "Ready".
+  # Remove an option line and its "if" block to keep an action out of it; the
+  # index numbers below count the options from 0.
+  - platform: template
+    name: "Quick Action"
+    id: quick_action
+    icon: "mdi:gesture-tap-button"
+    optimistic: true
+    restore_value: false
+    options:
+      - "Ready"
+      - "Boil Water"
+      - "Cancel Boil"
+      - "Dispense Cold"
+      - "Dispense Hot"
+      - "Stop Dispensing"
+    initial_option: "Ready"
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return i == 1;'
+            then:
+              - button.press: btn_boil
+        - if:
+            condition:
+              lambda: 'return i == 2;'
+            then:
+              - button.press: btn_cancel_boil
+        - if:
+            condition:
+              lambda: 'return i == 3 && !id(dose_pending);'
+            then:
+              - button.press: btn_dispense_cold
+        - if:
+            condition:
+              lambda: 'return i == 4 && !id(dose_pending);'
+            then:
+              - button.press: btn_dispense_hot
+        # While a dose from this firmware is running, choosing a dispense
+        # option again stops the water instead of starting a second dose.
+        # Apple Home sends the same choice again when a lit switch is tapped.
+        - if:
+            condition:
+              lambda: 'return i == 5 || ((i == 3 || i == 4) && id(dose_pending));'
+            then:
+              - button.press: btn_stop
+        # Back to "Ready" so that the same action can be chosen again.
+        - if:
+            condition:
+              lambda: 'return i != 0;'
+            then:
+              - delay: 1s
+              - select.set_index:
+                  id: quick_action
+                  index: 0
+  # Amount presets as a second entity for Apple Home, where a number entity
+  # cannot be shown. Choosing "250 mL" writes 250 into "Dispense Amount". An
+  # amount typed in Home Assistant selects the matching preset here, or
+  # "Custom" when there is none. Choosing an amount never starts a dose.
+  # To change the list, edit only the option texts below. Keep the form
+  # "<number> mL", keep "Custom" first, and stay inside the limits of
+  # "Dispense Amount" (30 to 2000).
+  - platform: template
+    name: "Amount Preset"
+    id: amount_preset
+    icon: "mdi:cup-outline"
+    optimistic: true
+    restore_value: false
+    options:
+      - "Custom"
+      - "100 mL"
+      - "150 mL"
+      - "200 mL"
+      - "250 mL"
+      - "330 mL"
+      - "500 mL"
+      - "750 mL"
+      - "1000 mL"
+    initial_option: "Custom"
+    on_value:
+      then:
+        # A preset was chosen: write its amount (the number at the start of
+        # the option text).
+        - if:
+            condition:
+              lambda: |-
+                int ml = 0;
+                for (const char *p = x.c_str(); *p >= '0' && *p <= '9'; p++) ml = ml * 10 + (*p - '0');
+                float cur = id(dose_ml).state;
+                return ml > 0 && !(cur > ml - 0.5f && cur < ml + 0.5f);
+            then:
+              - number.set:
+                  id: dose_ml
+                  value: !lambda |-
+                    int ml = 0;
+                    for (const char *p = x.c_str(); *p >= '0' && *p <= '9'; p++) ml = ml * 10 + (*p - '0');
+                    return ml;
+        # "Custom" was chosen, or published at start-up, although the current
+        # amount is one of the presets: show that preset.
+        - if:
+            condition:
+              lambda: |-
+                if (i != 0) return false;
+                float cur = id(dose_ml).state;
+                if (!(cur >= 1.0f)) return false;
+                std::string want = std::to_string((int) (cur + 0.5f)) + " mL";
+                return id(amount_preset).index_of(want.c_str()).has_value();
+            then:
+              - delay: 200ms
+              - select.set_index:
+                  id: amount_preset
+                  index: !lambda |-
+                    float cur = id(dose_ml).state;
+                    if (!(cur >= 1.0f)) return 0;
+                    std::string want = std::to_string((int) (cur + 0.5f)) + " mL";
+                    auto idx = id(amount_preset).index_of(want.c_str());
+                    return idx.has_value() ? idx.value() : 0;
+
+text_sensor:
+  - platform: template
+    name: "Firmware Version"
+    id: fw_version
+    icon: "mdi:chip"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "Hot Tank Type"
+    id: tank_type
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "Self Test Results"
+    id: selftest
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "Controller Errors"
+    id: errors_text
+    icon: "mdi:alert-circle-outline"
+    update_interval: never
+  - platform: template
+    name: "Buttons Raw"
+    id: buttons_raw
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "Last Controller Event"
+    id: last_event
+    update_interval: never
+  - platform: template
+    name: "Last Parameter Record"
+    id: last_param
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    name: "Last Command Result"
+    id: last_cmd_result
+    icon: "mdi:console"
+    entity_category: diagnostic
+    update_interval: never
+
+sensor:
+  - platform: template
+    name: "Hot Tank Top Temperature"
+    id: temp_ht
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Hot Tank Bottom Temperature"
+    id: temp_hb
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Cold Tank Temperature"
+    id: temp_cb
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "ADC Hot Top"
+    id: adc_ht
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "ADC Hot Bottom"
+    id: adc_hb
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "ADC Cold"
+    id: adc_cb
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  # The unit is an assumption: 10627 counts since May 2021 is about 5 litres
+  # per day, and the technician screen shows the same number as "WU".
+  - platform: template
+    name: "Total Water Usage"
+    id: water_usage
+    unit_of_measurement: "L"
+    device_class: water
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Dosage Time Left"
+    id: dosage_left
+    icon: "mdi:timer-sand"
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Cold Dispensing Count"
+    id: cold_count
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Cold Water Usage Raw"
+    id: cold_usage
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Inlet Water Usage Raw"
+    id: inlet_usage
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Extra Hot Cycles"
+    id: exhot_cycles
+    icon: "mdi:kettle-steam-outline"
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Hot Water Usage Raw"
+    id: hot_usage
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Heater Run Time"
+    id: heater_hours
+    entity_category: diagnostic
+    unit_of_measurement: "h"
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Compressor Run Time"
+    id: compressor_hours
+    entity_category: diagnostic
+    unit_of_measurement: "h"
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Heating Gradient"
+    id: heating_gradient
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Cooling Gradient"
+    id: cooling_gradient
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Known Parameter Count"
+    id: param_count
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+  - platform: internal_temperature
+    name: "ESP Temperature"
+    update_interval: 60s
+
+binary_sensor:
+  - platform: status
+    name: "Connection Status"
+  # ON while the controller answers the polls.
+  - platform: template
+    name: "Controller Link"
+    id: link_ok
+    device_class: connectivity
+    entity_category: diagnostic
+  - platform: template
+    name: "Controller Error"
+    id: error_present
+    device_class: problem
+  - platform: template
+    name: "Dispensing"
+    id: dispensing
+    icon: "mdi:water"
+  - platform: template
+    name: "UV Lamp In Position"
+    id: in_uv_pos
+  - platform: template
+    name: "UV Ready"
+    id: in_uv_ready
+  - platform: template
+    name: "Heater Feedback"
+    id: in_heater_fb
+  - platform: template
+    name: "Output UV Drive"
+    id: out_0
+  - platform: template
+    name: "Output Fan"
+    id: out_1
+  - platform: template
+    name: "Output Compressor"
+    id: out_2
+  - platform: template
+    name: "Output Heater"
+    id: out_3
+  - platform: template
+    name: "Output Cold Valve"
+    id: out_4
+  - platform: template
+    name: "Output Hot Valve"
+    id: out_5
+  - platform: template
+    name: "Output Inlet Valve"
+    id: out_6
+  - platform: template
+    name: "Output LCD Backlight"
+    id: out_7
+  - platform: template
+    name: "Output Feedline"
+    id: out_8
+  - platform: template
+    name: "Output LED0"
+    id: out_9
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED1"
+    id: out_10
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED2"
+    id: out_11
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED3"
+    id: out_12
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED4"
+    id: out_13
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED5"
+    id: out_14
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED6"
+    id: out_15
+    entity_category: diagnostic
+  - platform: template
+    name: "Output LED7"
+    id: out_16
+    entity_category: diagnostic
